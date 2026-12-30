@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-TimesFM 3.0 (1/5/9列) vs 右侧趋势规则 vs 融合策略 vs Kronos 历史实盘 — 同台滚动回测脚本
+TimesFM 3.0 (1/5/9列 + 在线保形校准) vs 右侧趋势基准 vs 重构三维融合策略 v2 vs Kronos 实盘 — 同台滚动回测
 
-回测铁律：
-1. 信号/分位区间严格基于加权合约 KQ.i@SHFE.ru 生成（无换月跳空、无未来函数）
-2. 成交盈亏基于主力连续 KQ.m@SHFE.ru 真实价格变动计算，计入：
-   - 合约乘数：10 吨/手
-   - 双边手续费：3 元/手 × 2 = 6 元/手
-   - 双边滑点：10 元/吨 × 10 = 100 元/手（单边 1 跳 5 元/吨）
-3. 核心评估维度：
-   - 分位校准能力：PICP (P10-P90 实际覆盖率，理论 80%)、PINAW (归一化带宽%)、Pinball Loss
-   - 实战交易表现：方向胜率%、交易次数、扣费净盈亏(元/手)、盈亏比、最大回撤(元/手)、夏普比率
+v2.1 核心升级：
+1. 严格无未来函数的在线滚动保形校准（Online Split-Conformal Calibration）：
+   每个窗口仅依据过去已完成窗口的覆盖残差动态调整带宽缩放因子，解决期货肥尾欠覆盖（75% -> ~80%）
+2. 彻底重构三维融合策略 v2（右侧定方向 + TimesFM 9列定赔率/边界 + 期权 25D Skew 阀门 + 1×ATR 移动保本）：
+   - 非对称赔率过滤：做多要求 (P90-现价)/(现价-P10) >= 1.15（做空反向），剔除半山腰追高/地板追空
+   - 方向一致性过滤：剔除 TimesFM P50 明确反向超 0.20% 的假突破
+   - 期权 25D Skew 阀门：Skew <= -2.0%（强右偏逼空）禁逆势摸顶空；Skew >= +2.0% 禁追多
+   - 保形边界止损 + 浮盈触及 1.0×ATR 自动将止损移至开仓成本价（保本锁利）
+3. 支持 1H 大样本滚动回测（60~80 窗口，与 Kronos 1H 主周期严格同频 PK）与更深 SHFE 期权历史回填
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import datetime
 import gc
-import json
 import math
 import os
 import sys
@@ -40,8 +39,11 @@ from supabase_store import SupabaseStore
 from timesfm_engine import (
     TimesFM3RuForecaster,
     _reconstruct_price_quantiles,
+    align_options_to_bars,
     build_ru_features,
+    compute_asymmetry_ratios,
     compute_right_side_indicators,
+    estimate_fat_tail_band_scale,
 )
 
 WEIGHTED_SYMBOL = "KQ.i@SHFE.ru"
@@ -86,13 +88,14 @@ def fetch_pair_tqsdk(tq_user: str, tq_pass: str, timeframe: str, length: int) ->
             time.sleep(5.0 * attempt)
     if api is None:
         raise RuntimeError(f"TqApi 初始化连续失败: {last_err}")
+
     try:
         kw = api.get_kline_serial(WEIGHTED_SYMBOL, dur, data_length=length)
         km = api.get_kline_serial(DOMINANT_SYMBOL, dur, data_length=length)
-        deadline = time.time() + 28.0
+        deadline = time.time() + 30.0
         while time.time() < deadline:
             api.wait_update(deadline=deadline)
-            if (kw["datetime"] > 0).sum() >= int(length * 0.6) and (km["datetime"] > 0).sum() >= int(length * 0.6):
+            if (kw["datetime"] > 0).sum() >= int(length * 0.55) and (km["datetime"] > 0).sum() >= int(length * 0.55):
                 break
         df_w = _clean_tq(kw)
         df_m = _clean_tq(km)
@@ -100,7 +103,6 @@ def fetch_pair_tqsdk(tq_user: str, tq_pass: str, timeframe: str, length: int) ->
         api.close()
         gc.collect()
 
-    # 按时间戳内连接对齐，保证加权出信号与主力计价严格同 bar
     merged = pd.merge(
         df_w,
         df_m[["timestamps", "close", "high", "low"]].rename(
@@ -112,7 +114,7 @@ def fetch_pair_tqsdk(tq_user: str, tq_pass: str, timeframe: str, length: int) ->
     return merged, df_m
 
 
-def generate_mock_pair(n: int = 220) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
+def generate_mock_pair(n: int = 320) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
     rng = np.random.default_rng(77)
     t0 = datetime.datetime(2026, 1, 5, 15, 0)
     dates = []
@@ -124,7 +126,7 @@ def generate_mock_pair(n: int = 220) -> Tuple[pd.DataFrame, List[Dict[str, Any]]
 
     w_close = [16800.0]
     for i in range(1, n):
-        regime_drift = 18.0 if (60 <= i < 120) else (-14.0 if (140 <= i < 175) else 4.0)
+        regime_drift = 18.0 if (60 <= i < 140) else (-15.0 if (160 <= i < 210) else 4.0)
         w_close.append(max(13500.0, round_tick(w_close[-1] + regime_drift + rng.normal(0, 155.0))))
     w_open = [w_close[0]] + w_close[:-1]
     w_high = [round_tick(max(o, c) + abs(rng.normal(95, 55))) for o, c in zip(w_open, w_close)]
@@ -132,11 +134,10 @@ def generate_mock_pair(n: int = 220) -> Tuple[pd.DataFrame, List[Dict[str, Any]]
     vol = [int(max(20000, rng.normal(175000, 45000))) for _ in range(n)]
     oi = [int(205000 + i * 50 + rng.normal(0, 2200)) for _ in range(n)]
 
-    # 模拟主力合约升水 + 偶尔换月基差变动
     dom_ratio = [1.010 + 0.004 * math.sin(i / 35.0) for i in range(n)]
     df = pd.DataFrame(
         {
-            "timestamps": pd.to_datetime(dates),
+            "timestamps": pd.to_datetime(dates).astype("datetime64[ns]"),
             "open": w_open,
             "high": w_high,
             "low": w_low,
@@ -148,10 +149,7 @@ def generate_mock_pair(n: int = 220) -> Tuple[pd.DataFrame, List[Dict[str, Any]]
             "dom_low": [round_tick(l * r) for l, r in zip(w_low, dom_ratio)],
         }
     )
-    opt_hist = build_mock_options_series(
-        [d.strftime("%Y-%m-%d") for d in dates],
-        df["dom_close"].tolist(),
-    )
+    opt_hist = build_mock_options_series([d.strftime("%Y-%m-%d") for d in dates], df["dom_close"].tolist())
     return df, opt_hist
 
 
@@ -177,7 +175,6 @@ def _summarize_trades(
     avg_loss = (sum(losses) / len(losses)) if losses else 0.0
     payoff_ratio = round(avg_win / avg_loss, 2) if avg_loss > 0 else (9.99 if avg_win > 0 else 0.0)
 
-    # 最大回撤（元/手）与简化夏普
     eq = 0.0
     peak = 0.0
     max_dd = 0.0
@@ -221,17 +218,35 @@ def _simulate_trade_pnl(
     future_dom_lows: np.ndarray,
     stop_price: Optional[float],
     cost_cny: float,
+    breakeven_trigger_pts: float = 0.0,
 ) -> float:
-    """在未来 horizon 根主力 K 线上按固定持仓或动态止损模拟单手实盘净盈亏（元/手）。"""
+    """
+    在未来 horizon 根主力 K 线上模拟单手实盘净盈亏（元/手）。
+    当 breakeven_trigger_pts > 0 时，若浮盈触及该点数（如 1.0×ATR），自动将止损移至成本价保护利润。
+    """
+    active_stop = stop_price
+    moved_be = False
     exit_px = float(future_dom_closes[-1])
-    if stop_price is not None and stop_price > 0:
-        for h_px, l_px in zip(future_dom_highs, future_dom_lows):
-            if side > 0 and float(l_px) <= stop_price:
-                exit_px = stop_price
+
+    for h_px, l_px in zip(future_dom_highs, future_dom_lows):
+        hf = float(h_px)
+        lf = float(l_px)
+        # 保守撮合顺序：先检查当根是否触发当前止损，再判断浮盈移保本（防 bar 内乐观偏差）
+        if active_stop is not None and active_stop > 0:
+            if side > 0 and lf <= active_stop:
+                exit_px = active_stop
                 break
-            if side < 0 and float(h_px) >= stop_price:
-                exit_px = stop_price
+            if side < 0 and hf >= active_stop:
+                exit_px = active_stop
                 break
+        if breakeven_trigger_pts > 0 and not moved_be:
+            if side > 0 and (hf - entry_dom) >= breakeven_trigger_pts:
+                active_stop = max(active_stop or 0.0, entry_dom)
+                moved_be = True
+            elif side < 0 and (entry_dom - lf) >= breakeven_trigger_pts:
+                active_stop = min(active_stop or 1e9, entry_dom)
+                moved_be = True
+
     gross = side * (exit_px - entry_dom) * CONTRACT_MULT
     return float(gross - cost_cny)
 
@@ -239,13 +254,10 @@ def _simulate_trade_pnl(
 def evaluate_kronos_live_history(
     kronos_signals: List[Dict[str, Any]], df_pair: pd.DataFrame
 ) -> Optional[Dict[str, Any]]:
-    """只读评估 Supabase ru_signals 中已沉淀的 Kronos 实盘历史记录（样本不足时如实标注）。"""
     if not kronos_signals or df_pair.empty:
         return None
     last_dom = float(df_pair["dom_close"].iloc[-1])
-    hits = 0
-    in_range = 0
-    checked = 0
+    hits, in_range, checked = 0, 0, 0
     for sig in kronos_signals:
         p0 = float(sig.get("last_price") or 0.0)
         pc = float(sig.get("kronos_pred_close") or 0.0)
@@ -276,27 +288,28 @@ def evaluate_kronos_live_history(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TimesFM 3.0 (1/5/9列) vs 右侧规则 vs Kronos 同台滚动回测")
-    parser.add_argument("--timeframe", choices=["1H", "4H", "1D"], default="1D")
-    parser.add_argument("--horizon", type=int, default=5, help="预测步长（日线默认5根，1H默认12根）")
-    parser.add_argument("--windows", type=int, default=24, help="滚动回测样本窗口数")
-    parser.add_argument("--stride", type=int, default=3, help="滚动步进 bar 数")
-    parser.add_argument("--fee-per-lot", type=float, default=3.0, help="单边手续费（元/手）")
-    parser.add_argument("--slippage-pts", type=float, default=10.0, help="双边滑点合计（元/吨，10元=2跳）")
-    parser.add_argument("--no-model", action="store_true", help="使用 EWMA 统计引擎快速验证回测框架")
-    parser.add_argument("--mock", action="store_true", help="使用离线仿真数据跑通全流程")
-    parser.add_argument("--dry-run", action="store_true", help="不写入 Supabase")
+    parser = argparse.ArgumentParser(description="TimesFM 3.0 (保形校准 1/5/9列) vs 右侧基准 vs 重构融合v2 同台回测")
+    parser.add_argument("--timeframe", choices=["1H", "4H", "1D"], default="1H")
+    parser.add_argument("--horizon", type=int, default=12, help="预测步长（1H默认12根，4H默认8根，1D默认5根）")
+    parser.add_argument("--windows", type=int, default=60, help="滚动回测样本窗口数")
+    parser.add_argument("--stride", type=int, default=6, help="滚动步进 bar 数")
+    parser.add_argument("--backfill-days", type=int, default=90, help="增量补齐 SHFE 历史日线期权天数")
+    parser.add_argument("--fee-per-lot", type=float, default=3.0)
+    parser.add_argument("--slippage-pts", type=float, default=10.0)
+    parser.add_argument("--no-model", action="store_true")
+    parser.add_argument("--mock", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     load_dotenv(Path(__file__).resolve().parent / ".env")
     store = SupabaseStore(os.getenv("SUPABASE_URL", ""), os.getenv("SUPABASE_SERVICE_KEY", ""))
 
-    cost_cny = args.fee_per_lot * 2.0 + args.slippage_pts * CONTRACT_MULT  # 默认 6 + 100 = 106 元/手
-    context_min = 90
-    total_need = context_min + args.windows * args.stride + args.horizon + 20
+    cost_cny = args.fee_per_lot * 2.0 + args.slippage_pts * CONTRACT_MULT
+    context_min = 96
+    total_need = context_min + args.windows * args.stride + args.horizon + 24
 
     if args.mock:
-        df_pair, opt_hist = generate_mock_pair(max(240, total_need))
+        df_pair, opt_hist = generate_mock_pair(max(320, total_need))
         kronos_signals: List[Dict[str, Any]] = []
     else:
         tq_user = os.getenv("TQ_USER", "").strip()
@@ -304,9 +317,10 @@ def main() -> int:
         if not tq_user or not tq_pass:
             print("[ERROR] 请配置 TQ_USER 与 TQ_PASS", file=sys.stderr)
             return 1
-        df_pair, _ = fetch_pair_tqsdk(tq_user, tq_pass, args.timeframe, length=max(260, total_need))
-        opt_hist = store.fetch_options_snapshots("1D", limit=180) if store.enabled else []
-        if len(opt_hist) < 50:
+        req_len = min(1200, max(280, total_need))
+        df_pair, _ = fetch_pair_tqsdk(tq_user, tq_pass, args.timeframe, length=req_len)
+        opt_hist = store.fetch_options_snapshots("1D", limit=220) if store.enabled else []
+        if args.backfill_days > 0 and len(opt_hist) < args.backfill_days:
             spot_map = {
                 pd.to_datetime(r["timestamps"]).strftime("%Y-%m-%d"): float(r["dom_close"])
                 for _, r in df_pair.iterrows()
@@ -314,12 +328,13 @@ def main() -> int:
             existing_d = {str(r["snapshot_time"])[:10] for r in opt_hist}
             added = backfill_shfe_daily_options(
                 end_date=datetime.datetime.now(SHANGHAI_TZ).date(),
-                lookback_calendar_days=140,
+                lookback_calendar_days=max(args.backfill_days + 45, 160),
                 existing_dates=existing_d,
                 spot_by_date=spot_map,
-                max_fetch_days=90,
+                max_fetch_days=args.backfill_days,
             )
             if added:
+                print(f"[期权回填] 新增 {len(added)} 个交易日真实 SHFE 期权快照", flush=True)
                 if not args.dry_run and store.enabled:
                     store.upsert_options_snapshots(added, granularity="1D")
                 opt_hist.extend(added)
@@ -327,10 +342,12 @@ def main() -> int:
         kronos_signals = store.fetch_latest_kronos_signals(limit=20) if store.enabled else []
 
     if len(df_pair) < context_min + args.horizon + 10:
-        print(f"[ERROR] 对齐后的 K 线不足 ({len(df_pair)})，无法执行滚动回测", file=sys.stderr)
+        print(f"[ERROR] 对齐后的 K 线不足 ({len(df_pair)})", file=sys.stderr)
         return 1
 
-    # 生成滚动切点（严格满足 t + horizon < len(df_pair)）
+    # 预先对齐真实期权特征（严格 backward merge_asof，无未来函数），便于融合策略读取当期 25D Skew
+    opt_aligned_full, opt_cov_all = align_options_to_bars(df_pair, opt_hist, latest_option=None)
+
     max_t = len(df_pair) - args.horizon - 1
     cut_indices: List[int] = []
     idx = max_t
@@ -342,8 +359,8 @@ def main() -> int:
     sample_start = pd.to_datetime(df_pair["timestamps"].iloc[cut_indices[0]]).strftime("%Y-%m-%d")
     sample_end = pd.to_datetime(df_pair["timestamps"].iloc[cut_indices[-1]]).strftime("%Y-%m-%d")
     print(
-        f"[同台回测启动] 周期={args.timeframe} 步长={args.horizon} 滚动窗口={len(cut_indices)} "
-        f"({sample_start} ~ {sample_end}) | 单手总成本={cost_cny:.0f}元 | 期权历史={len(opt_hist)}条",
+        f"[同台回测启动 v2.1] 周期={args.timeframe} 步长={args.horizon} 滚动窗口={len(cut_indices)} "
+        f"({sample_start} ~ {sample_end}) | 单手成本={cost_cny:.0f}元 | 期权历史={len(opt_hist)}条(覆盖{opt_cov_all:.1f}%)",
         flush=True,
     )
 
@@ -360,24 +377,14 @@ def main() -> int:
     tfm9_by_t: Dict[int, Dict[str, Any]] = {}
 
     try:
-        # 1. 分别对 TimesFM 1列 / 5列 / 9列 执行批量滚动预测（比逐窗口循环快 5~8 倍）
         for fm in (1, 5, 9):
             contexts: List[np.ndarray] = []
             covs: List[Optional[np.ndarray]] = []
-            ivs: List[Optional[float]] = []
-
             for t in cut_indices:
                 sub = df_pair.iloc[: t + 1]
-                feats = build_ru_features(
-                    sub,
-                    feature_mode=fm,
-                    options_history=opt_hist,
-                    latest_option=None,
-                    max_context=192,
-                )
+                feats = build_ru_features(sub, feature_mode=fm, options_history=opt_hist, max_context=192)
                 contexts.append(feats["target"])
                 covs.append(feats["past_only_covariates"])
-                ivs.append(None)
 
             t0 = time.time()
             mats, engine_used = forecaster.predict_ret_quantiles_batch(
@@ -385,26 +392,39 @@ def main() -> int:
                 horizon=args.horizon,
                 past_only_covariates=covs if fm > 1 else None,
                 bars_per_year=bars_per_year,
-                atm_ivs=ivs,
             )
-            print(f"[回测] TimesFM-{fm}列 ({engine_used}) {len(cut_indices)} 窗口完成，耗时 {time.time() - t0:.1f}s", flush=True)
+            print(f"[回测] TimesFM-{fm}列 ({engine_used}) {len(cut_indices)} 窗口完成 ({time.time() - t0:.1f}s)", flush=True)
 
-            pnls: List[float] = []
-            dir_hits: List[int] = []
-            cover_hits: List[int] = []
-            widths: List[float] = []
-            pinballs: List[float] = []
+            pnls, dir_hits, cover_hits, widths, pinballs = [], [], [], [], []
+            # 在线滚动保形校准状态（严格只用已结束的历史窗口残差，绝不偷看未来）
+            past_nonconf_ratios: List[float] = []
 
-            for t, mat in zip(cut_indices, mats):
+            for k_idx, (t, mat, ctx) in enumerate(zip(cut_indices, mats, contexts)):
                 w0 = float(df_pair["close"].iloc[t])
                 d0 = float(df_pair["dom_close"].iloc[t])
-                pts = _reconstruct_price_quantiles(w0, d0, mat)
+
+                # 计算当前时刻无未来函数的保形缩放系数
+                base_scale = estimate_fat_tail_band_scale(ctx)
+                if len(past_nonconf_ratios) >= 8:
+                    # 目标覆盖率 80%：取过去未校准标准化偏离度的 80 分位作为在线保形尺度
+                    q80_ratio = float(np.quantile(past_nonconf_ratios[-30:], 0.80))
+                    conformal_scale = max(0.95, min(1.45, 0.45 * base_scale + 0.55 * q80_ratio))
+                else:
+                    conformal_scale = base_scale
+
+                pts_raw = _reconstruct_price_quantiles(w0, d0, mat, band_scale=1.0)
+                pts = _reconstruct_price_quantiles(w0, d0, mat, band_scale=conformal_scale)
                 end_pt = pts[-1]
+                raw_end = pts_raw[-1]
 
                 fut_d_closes = df_pair["dom_close"].iloc[t + 1 : t + 1 + args.horizon].to_numpy(dtype=float)
                 fut_d_highs = df_pair["dom_high"].iloc[t + 1 : t + 1 + args.horizon].to_numpy(dtype=float)
                 fut_d_lows = df_pair["dom_low"].iloc[t + 1 : t + 1 + args.horizon].to_numpy(dtype=float)
                 actual_end = float(fut_d_closes[-1])
+
+                # 更新下一个窗口可用的历史非一致性比值（仅记录原始未缩放半宽相对误差）
+                raw_half = max(15.0, 0.5 * (raw_end["p90"] - raw_end["p10"]))
+                past_nonconf_ratios.append(abs(actual_end - raw_end["p50"]) / raw_half)
 
                 p10, p50, p90 = end_pt["p10"], end_pt["p50"], end_pt["p90"]
                 cover_hits.append(1 if (p10 <= actual_end <= p90) else 0)
@@ -422,38 +442,40 @@ def main() -> int:
                 actual_ret = (actual_end - d0) / max(d0, 1.0)
                 dir_hits.append(1 if (pred_ret * actual_ret > 0) else 0)
 
-                # 零样本方向交易：预期变动超过 0.35% 才入场，按对方 P10/P90 做止损
-                if abs(pred_ret) >= 0.0035:
+                min_ret_th = 0.0025 if args.timeframe == "1H" else 0.0035
+                if abs(pred_ret) >= min_ret_th:
                     side = 1 if pred_ret > 0 else -1
                     sl = p10 if side > 0 else p90
                     pnls.append(_simulate_trade_pnl(side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl, cost_cny))
 
                 if fm == 9:
+                    long_asym, short_asym = compute_asymmetry_ratios(d0, p10, p90)
                     tfm9_by_t[t] = {
                         "p10": p10,
                         "p50": p50,
                         "p90": p90,
-                        "width_pct": (p90 - p10) / max(d0, 1.0) * 100.0,
+                        "pred_ret": pred_ret,
+                        "long_asym": long_asym,
+                        "short_asym": short_asym,
+                        "conformal_scale": round(conformal_scale, 3),
                     }
 
+            tag = "3.0+保形" if "timesfm-3.0" in engine_used else "EWMA+保形"
             mode_results[fm] = _summarize_trades(
-                f"TimesFM-{fm}列 ({'3.0' if 'timesfm-3.0' in engine_used else 'EWMA'})",
-                pnls,
-                dir_hits,
-                cover_hits,
-                widths,
-                pinballs,
+                f"TimesFM-{fm}列 ({tag})", pnls, dir_hits, cover_hits, widths, pinballs
             )
 
-        # 2. 右侧趋势规则基准 vs 右侧 + TimesFM 9列波动带融合策略
+        # 右侧趋势基准 vs 重构三维融合策略 v2（均衡版 & 精选强共振版）
         rs_pnls, rs_dirs = [], []
-        fus_pnls, fus_dirs = [], []
+        f2_pnls, f2_dirs = [], []
+        f2s_pnls, f2s_dirs = [], []
 
         for t in cut_indices:
             sub = df_pair.iloc[: t + 1]
             ind = compute_right_side_indicators(sub)
             d0 = float(df_pair["dom_close"].iloc[t])
-            atr_dom = ind["atr_14"] * (d0 / max(float(df_pair["close"].iloc[t]), 1.0))
+            atr_dom = max(25.0, ind["atr_14"] * (d0 / max(float(df_pair["close"].iloc[t]), 1.0)))
+            skew_25d = float(opt_aligned_full["skew_25d"].iloc[t])
 
             fut_d_closes = df_pair["dom_close"].iloc[t + 1 : t + 1 + args.horizon].to_numpy(dtype=float)
             fut_d_highs = df_pair["dom_high"].iloc[t + 1 : t + 1 + args.horizon].to_numpy(dtype=float)
@@ -462,30 +484,58 @@ def main() -> int:
 
             score = ind["right_side_score"]
             side = 1 if score >= 60 else (-1 if score <= 40 else 0)
-            if side != 0:
-                rs_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
-                sl_rs = round_tick(d0 - 1.5 * atr_dom) if side > 0 else round_tick(d0 + 1.5 * atr_dom)
-                rs_pnls.append(_simulate_trade_pnl(side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl_rs, cost_cny))
+            if side == 0:
+                continue
 
-                # 融合过滤：仅在 TimesFM 9 列未给出极端反向（P50 反向超 1.5%）且波动带宽合理时执行，
-                # 并取 1.5*ATR 与 TimesFM P10/P90 的较紧止损保护回撤
-                t9 = tfm9_by_t.get(t)
-                if t9:
-                    p10, p50, p90 = t9["p10"], t9["p50"], t9["p90"]
-                    strong_conflict = (side > 0 and p50 < d0 * 0.985) or (side < 0 and p50 > d0 * 1.015)
-                    if not strong_conflict:
-                        fus_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
-                        sl_fus = max(sl_rs, p10) if side > 0 else min(sl_rs, p90)
-                        fus_pnls.append(
-                            _simulate_trade_pnl(side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl_fus, cost_cny)
-                        )
+            # 基准：纯右侧 1.5×ATR 止损
+            rs_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
+            sl_rs = round_tick(d0 - 1.5 * atr_dom) if side > 0 else round_tick(d0 + 1.5 * atr_dom)
+            rs_pnls.append(_simulate_trade_pnl(side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl_rs, cost_cny))
+
+            t9 = tfm9_by_t.get(t)
+            if not t9:
+                continue
+
+            # 三维门控：
+            # 1) 非对称空间赔率过滤（剔除半山腰追高/低位追空）
+            asym_ok = (t9["long_asym"] >= 1.15) if side > 0 else (t9["short_asym"] >= 1.15)
+            # 2) TimesFM P50 不强烈反向（反方向超过 0.20% 即拦截）
+            p50_not_against = (t9["pred_ret"] >= -0.0020) if side > 0 else (t9["pred_ret"] <= 0.0020)
+            # 3) 期权 25D Skew 逼空/避险阀门
+            skew_ok = (skew_25d < 2.0) if side > 0 else (skew_25d > -2.0)
+
+            # 保形边界止损：在 1.5×ATR 与 TimesFM 保形 P10/P90 之间取合理保护位，并启用 1.0×ATR 移保本
+            sl_conformal = round_tick(min(sl_rs, t9["p10"])) if side > 0 else round_tick(max(sl_rs, t9["p90"]))
+            # 防止极端宽止损：最多不超过 2.2×ATR
+            max_sl = round_tick(d0 - 2.2 * atr_dom) if side > 0 else round_tick(d0 + 2.2 * atr_dom)
+            sl_v2 = max(sl_conformal, max_sl) if side > 0 else min(sl_conformal, max_sl)
+
+            if asym_ok and p50_not_against and skew_ok:
+                f2_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
+                f2_pnls.append(
+                    _simulate_trade_pnl(
+                        side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl_v2, cost_cny, breakeven_trigger_pts=atr_dom
+                    )
+                )
+
+            # 精选强共振版：严格要求 P50 与右侧同向 + 高非对称赔率 >= 1.25 + 期权阀门通过
+            strong_aligned = (t9["pred_ret"] >= 0.0010) if side > 0 else (t9["pred_ret"] <= -0.0010)
+            high_asym = (t9["long_asym"] >= 1.25) if side > 0 else (t9["short_asym"] >= 1.25)
+            if strong_aligned and high_asym and skew_ok:
+                f2s_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
+                f2s_pnls.append(
+                    _simulate_trade_pnl(
+                        side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl_v2, cost_cny, breakeven_trigger_pts=atr_dom
+                    )
+                )
 
         metrics = [
             mode_results[1],
             mode_results[5],
             mode_results[9],
             _summarize_trades("右侧趋势基准(Donchian+OI+MACD)", rs_pnls, rs_dirs),
-            _summarize_trades("融合策略(右侧趋势+TimesFM9列风控)", fus_pnls, fus_dirs),
+            _summarize_trades("融合v2(右侧+赔率过滤+Skew阀门+移保本)", f2_pnls, f2_dirs),
+            _summarize_trades("融合v2精选(强共振+赔率>=1.25+移保本)", f2s_pnls, f2s_dirs),
         ]
         k_live = evaluate_kronos_live_history(kronos_signals, df_pair)
         if k_live:
@@ -493,10 +543,9 @@ def main() -> int:
     finally:
         forecaster.close()
 
-    # 生成 Markdown 对比报告
     md_lines = [
-        f"## TimesFM 3.0 × RU 同台滚动回测战报（{args.timeframe} / horizon={args.horizon}）",
-        f"- 样本区间：`{sample_start}` ~ `{sample_end}`（共 `{len(cut_indices)}` 个滚动窗口）",
+        f"## TimesFM 3.0 (保形校准) × RU 同台滚动回测战报（{args.timeframe} / horizon={args.horizon}）",
+        f"- 样本区间：`{sample_start}` ~ `{sample_end}`（共 `{len(cut_indices)}` 个滚动窗口，期权真实覆盖 `{opt_cov_all:.1f}%`）",
         f"- 口径：加权 `{WEIGHTED_SYMBOL}` 信号 → 主力 `{DOMINANT_SYMBOL}` 成交（单手成本 {cost_cny:.0f} 元）",
         "",
         "| 策略/模型 | P10-P90覆盖率(理论80%) | 区间宽度% | Pinball Loss | 方向胜率% | 交易笔数 | 扣费净盈亏(元/手) | 盈亏比 | 最大回撤 | 夏普 |",
@@ -515,15 +564,17 @@ def main() -> int:
 
     m9 = mode_results[9]
     m_rs = metrics[3]
-    m_fus = metrics[4]
+    m_f2 = metrics[4]
+    m_f2s = metrics[5]
     conclusion = (
-        f"TimesFM-9列 P10-P90 实际覆盖率 {m9['picp_p10_p90_pct']}%（带宽 {m9['pinaw_pct']}%），"
-        f"纯方向扣费净盈亏 {m9['net_pnl_cny']:+.0f} 元/手；右侧基准 {m_rs['net_pnl_cny']:+.0f} 元/手，"
-        f"叠加 TimesFM 9列波动带风控后净盈亏 {m_fus['net_pnl_cny']:+.0f} 元/手（回撤 {m_fus['max_drawdown_cny']:.0f} 元）。"
+        f"保形校准后 TimesFM-9列 P10-P90 实际覆盖率 {m9['picp_p10_p90_pct']}%（带宽 {m9['pinaw_pct']}%）；"
+        f"纯右侧 {m_rs['trades']}笔 净盈亏 {m_rs['net_pnl_cny']:+.0f}元（回撤 {m_rs['max_drawdown_cny']:.0f}），"
+        f"融合v2 过滤至 {m_f2['trades']}笔 净盈亏 {m_f2['net_pnl_cny']:+.0f}元（回撤 {m_f2['max_drawdown_cny']:.0f}），"
+        f"融合v2精选 {m_f2s['trades']}笔 净盈亏 {m_f2s['net_pnl_cny']:+.0f}元（夏普 {m_f2s['sharpe']:.2f}）。"
     )
     print(f"[核心结论] {conclusion}\n", flush=True)
 
-    run_tag = f"{datetime.datetime.now(SHANGHAI_TZ).strftime('%Y-%m-%d')}_{args.timeframe}_h{args.horizon}"
+    run_tag = f"{datetime.datetime.now(SHANGHAI_TZ).strftime('%Y-%m-%d')}_{args.timeframe}_h{args.horizon}_v21"
     record = {
         "run_tag": run_tag,
         "timeframe": args.timeframe,

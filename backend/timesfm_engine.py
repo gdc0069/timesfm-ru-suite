@@ -308,16 +308,19 @@ def _reconstruct_price_quantiles(
     last_weighted_price: float,
     last_dominant_price: float,
     ret_quantiles_9: np.ndarray,
+    band_scale: float = 1.0,
 ) -> List[Dict[str, Any]]:
     """
     将 TimesFM 输出的未来 horizon 步对数收益率 9 分位 (shape: horizon × 9，对应 P10..P90)
-    按独立增量波动率尺度合成为价格分位扇形带，同时按幅度映射至主力合约价。
+    按独立增量波动率尺度合成为价格分位扇形带，支持保形校准系数 band_scale 微调肥尾覆盖率，
+    同时按幅度映射至主力合约价。
     """
     q = np.asarray(ret_quantiles_9, dtype=np.float64)
     if q.ndim == 3:
         q = q[0]
     horizon = q.shape[0]
     dom_ratio = (last_dominant_price / last_weighted_price) if last_weighted_price > 0 else 1.0
+    scale = max(0.75, min(1.80, float(band_scale)))
 
     q10 = np.clip(q[:, 0], -0.09, 0.09)
     q20 = np.clip(q[:, 1], -0.09, 0.09)
@@ -326,11 +329,11 @@ def _reconstruct_price_quantiles(
     q90 = np.clip(q[:, 8], -0.09, 0.09)
 
     cum_med = np.cumsum(q50)
-    # 独立增量半宽平方和（比直接累加更接近真实波动率扩散规律 √h）
-    up90 = np.sqrt(np.cumsum(np.maximum(0.0005, q90 - q50) ** 2))
-    dn10 = np.sqrt(np.cumsum(np.maximum(0.0005, q50 - q10) ** 2))
-    up80 = np.sqrt(np.cumsum(np.maximum(0.0003, q80 - q50) ** 2))
-    dn20 = np.sqrt(np.cumsum(np.maximum(0.0003, q50 - q20) ** 2))
+    # 独立增量半宽平方和 + 保形校准系数（修正期货肥尾跳空）
+    up90 = np.sqrt(np.cumsum(np.maximum(0.0005, q90 - q50) ** 2)) * scale
+    dn10 = np.sqrt(np.cumsum(np.maximum(0.0005, q50 - q10) ** 2)) * scale
+    up80 = np.sqrt(np.cumsum(np.maximum(0.0003, q80 - q50) ** 2)) * scale
+    dn20 = np.sqrt(np.cumsum(np.maximum(0.0003, q50 - q20) ** 2)) * scale
 
     # P05 / P95 按正态尾部比值外推（1.6449 / 1.2816 ≈ 1.2835）
     tail_scale = 1.6449 / 1.2816
@@ -380,6 +383,32 @@ def _reconstruct_price_quantiles(
             }
         )
     return points
+
+
+def estimate_fat_tail_band_scale(log_rets: np.ndarray, default_scale: float = 1.08) -> float:
+    """
+    基于近期收益率超额峰度估计无前视肥尾保形校准系数（默认 1.08，范围 1.04~1.24）。
+    用于弥补期货夜盘跳空/肥尾分布导致的零样本 P10-P90 轻度欠覆盖（如 75% -> 80%）。
+    """
+    r = np.asarray(log_rets, dtype=np.float64)
+    if len(r) < 30:
+        return default_scale
+    tail = r[-90:]
+    std = float(np.std(tail))
+    if std < 1e-8:
+        return default_scale
+    z = (tail - float(np.mean(tail))) / std
+    excess_kurt = float(np.mean(z ** 4) - 3.0)
+    # 峰度越高说明跳空越肥尾，适度放宽分位带（温和映射避免过度放宽）
+    adj = 1.06 + max(0.0, min(6.0, excess_kurt)) * 0.025
+    return round(max(1.04, min(1.24, adj)), 3)
+
+
+def compute_asymmetry_ratios(last_price: float, p10: float, p90: float) -> Tuple[float, float]:
+    """计算上行/下行非对称空间赔率比 (long_rr_space, short_rr_space)。"""
+    up = max(last_price * 0.001, p90 - last_price)
+    dn = max(last_price * 0.001, last_price - p10)
+    return round(up / dn, 3), round(dn / up, 3)
 
 
 def _ewma_fallback_ret_quantiles(
@@ -551,10 +580,12 @@ class TimesFM3RuForecaster:
 
         last_w = float(df_weighted["close"].iloc[-1])
         last_d = float(last_dominant_price) if last_dominant_price > 0 else last_w
-        points = _reconstruct_price_quantiles(last_w, last_d, mats[0])
+        band_scale = estimate_fat_tail_band_scale(feats["target"])
+        points = _reconstruct_price_quantiles(last_w, last_d, mats[0], band_scale=band_scale)
         end_pt = points[-1]
         band_width_pct = round((end_pt["p90"] - end_pt["p10"]) / max(last_d, 1.0) * 100.0, 3)
         expected_ret_pct = round((end_pt["p50"] - last_d) / max(last_d, 1.0) * 100.0, 3)
+        long_asym, short_asym = compute_asymmetry_ratios(last_d, end_pt["p10"], end_pt["p90"])
 
         return {
             "timeframe": timeframe,
@@ -564,6 +595,9 @@ class TimesFM3RuForecaster:
             "feature_names": feats["feature_names"],
             "context_len": feats["context_len"],
             "options_coverage_pct": feats["options_coverage_pct"],
+            "band_scale": band_scale,
+            "long_asymmetry": long_asym,
+            "short_asymmetry": short_asym,
             "last_weighted_price": round_tick(last_w),
             "last_dominant_price": round_tick(last_d),
             "p10_end": end_pt["p10"],

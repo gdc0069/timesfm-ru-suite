@@ -4,28 +4,33 @@ on:
   workflow_dispatch:
     inputs:
       timeframe:
-        description: '回测周期'
+        description: '回测周期（推荐 1H 与 Kronos 同频大样本，或 1D）'
         required: false
-        default: '1D'
+        default: '1H'
         type: choice
         options:
-          - 1D
-          - 4H
           - 1H
+          - 4H
+          - 1D
       horizon:
-        description: '单次预测步长（日线推荐5，1H推荐12）'
+        description: '单次预测步长（1H推荐12，4H推荐8，1D推荐5）'
         required: false
-        default: '5'
+        default: '12'
         type: string
       windows:
-        description: '滚动测试窗口数'
+        description: '滚动测试窗口数（1H推荐60，1D推荐30）'
         required: false
-        default: '24'
+        default: '60'
         type: string
       stride:
-        description: '滚动步进 bar 数'
+        description: '滚动步进 bar 数（1H推荐6，1D推荐3）'
         required: false
-        default: '3'
+        default: '6'
+        type: string
+      backfill_days:
+        description: '增量补齐 SHFE 日线期权历史天数'
+        required: false
+        default: '90'
         type: string
 
 concurrency:
@@ -78,7 +83,8 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           backend/.venv/bin/python backend/backtest_compare.py \
-            --timeframe "${{ inputs.timeframe || '1D' }}" \
-            --horizon "${{ inputs.horizon || '5' }}" \
-            --windows "${{ inputs.windows || '24' }}" \
-            --stride "${{ inputs.stride || '3' }}"
+            --timeframe "${{ inputs.timeframe || '1H' }}" \
+            --horizon "${{ inputs.horizon || '12' }}" \
+            --windows "${{ inputs.windows || '60' }}" \
+            --stride "${{ inputs.stride || '6' }}" \
+            --backfill-days "${{ inputs.backfill_days || '90' }}"

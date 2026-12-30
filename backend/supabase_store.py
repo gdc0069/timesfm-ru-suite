@@ -151,3 +151,56 @@ class SupabaseStore:
         except Exception as exc:
             print(f"[Supabase 警告] 只读拉取 Kronos 对比信号失败（忽略继续）: {exc}", file=sys.stderr, flush=True)
         return []
+
+    def upsert_arena_pair(self, record: Dict[str, Any]) -> bool:
+        """写入双模型实盘对战记录（若表尚未建则安全降级，绝不中断主流程）。"""
+        if not self.enabled:
+            return False
+        url = f"{self.base_url}/rest/v1/timesfm_vs_kronos_arena"
+        try:
+            resp = requests.post(
+                url,
+                headers=self._headers("resolution=merge-duplicates,return=minimal"),
+                params={"on_conflict": "match_key"},
+                json=record,
+                timeout=15,
+            )
+            if resp.status_code in (200, 201, 204):
+                return True
+            print(f"[对战台账提示] 暂未写入 timesfm_vs_kronos_arena ({resp.status_code}): {resp.text[:160]}", flush=True)
+        except Exception as exc:
+            print(f"[对战台账警告] 写入异常（忽略继续）: {exc}", flush=True)
+        return False
+
+    def fetch_unsettled_arena(self, limit: int = 30) -> List[Dict[str, Any]]:
+        if not self.enabled:
+            return []
+        url = f"{self.base_url}/rest/v1/timesfm_vs_kronos_arena"
+        try:
+            resp = requests.get(
+                url,
+                headers=self._headers("return=representation"),
+                params={"select": "*", "settled": "eq.false", "order": "created_at.asc", "limit": str(limit)},
+                timeout=15,
+            )
+            if resp.status_code == 200 and isinstance(resp.json(), list):
+                return resp.json()
+        except Exception:
+            pass
+        return []
+
+    def settle_arena_row(self, row_id: int, updates: Dict[str, Any]) -> bool:
+        if not self.enabled:
+            return False
+        url = f"{self.base_url}/rest/v1/timesfm_vs_kronos_arena"
+        try:
+            resp = requests.patch(
+                url,
+                headers=self._headers("return=minimal"),
+                params={"id": f"eq.{row_id}"},
+                json=updates,
+                timeout=15,
+            )
+            return resp.status_code in (200, 204)
+        except Exception:
+            return False

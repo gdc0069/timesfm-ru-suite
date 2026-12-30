@@ -117,3 +117,53 @@ create policy "Allow anon read timesfm_ru_backtest_runs"
     using (true);
 
 grant select on public.timesfm_ru_backtest_runs to anon, authenticated;
+
+-- 4. TimesFM 3.0 vs Kronos 实盘对战台账（成对存档并事后自动结算真实收益与覆盖率）
+create table if not exists public.timesfm_vs_kronos_arena (
+    id bigint generated always as identity primary key,
+    created_at timestamptz not null default now(),
+    match_key text not null unique,
+    contract text not null,
+    timeframe text not null default '1H',
+    bar_time text not null,
+    entry_price numeric(10, 2) not null,
+    tfm_p10 numeric(10, 2),
+    tfm_p50 numeric(10, 2),
+    tfm_p90 numeric(10, 2),
+    tfm_band_scale numeric(6, 3),
+    tfm_bias text not null default 'NEUTRAL',
+    kronos_bar_time text,
+    kronos_direction text,
+    kronos_bias text not null default 'NEUTRAL',
+    kronos_pred_close numeric(10, 2),
+    kronos_pred_low numeric(10, 2),
+    kronos_pred_high numeric(10, 2),
+    bias_aligned boolean not null default false,
+    kronos_in_tfm_band boolean not null default false,
+    opt_atm_iv numeric(8, 3),
+    opt_skew_25d numeric(8, 3),
+    right_side_score integer default 50,
+    settled boolean not null default false,
+    settled_at timestamptz,
+    settle_bar_time text,
+    actual_close numeric(10, 2),
+    actual_ret_pct numeric(8, 3),
+    tfm_dir_hit boolean,
+    tfm_band_hit boolean,
+    kronos_dir_hit boolean,
+    kronos_band_hit boolean
+);
+
+create index if not exists idx_timesfm_arena_settled
+    on public.timesfm_vs_kronos_arena (settled, created_at desc);
+
+alter table public.timesfm_vs_kronos_arena enable row level security;
+
+drop policy if exists "Allow anon read timesfm_vs_kronos_arena" on public.timesfm_vs_kronos_arena;
+create policy "Allow anon read timesfm_vs_kronos_arena"
+    on public.timesfm_vs_kronos_arena
+    for select
+    to anon, authenticated
+    using (true);
+
+grant select on public.timesfm_vs_kronos_arena to anon, authenticated;

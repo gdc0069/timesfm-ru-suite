@@ -246,6 +246,57 @@ def _build_kronos_compare(
     }
 
 
+def _settle_pending_arena(store: SupabaseStore, df_1h_weighted: pd.DataFrame, dom_ratio: float) -> int:
+    """用最新拉到的真实 1H K 线自动结算已走过 12 根 K 线的历史双模型对战条目。"""
+    pending = store.fetch_unsettled_arena(limit=30)
+    if not pending or df_1h_weighted.empty:
+        return 0
+    ts_list = pd.to_datetime(df_1h_weighted["timestamps"]).tolist()
+    close_list = df_1h_weighted["close"].astype(float).tolist()
+    settled_cnt = 0
+
+    for row in pending:
+        bt_str = str(row.get("bar_time") or "")
+        try:
+            bt = pd.to_datetime(bt_str)
+        except Exception:
+            continue
+        # 找到大于等于 bar_time 的起始索引，走满 12 根 1H K 线即结算
+        start_idx = next((i for i, t in enumerate(ts_list) if t >= bt), None)
+        if start_idx is None or (start_idx + 12) >= len(close_list):
+            continue
+        settle_idx = start_idx + 12
+        actual_close = round_tick(close_list[settle_idx] * dom_ratio)
+        settle_bar = ts_list[settle_idx].strftime("%Y-%m-%d %H:%M")
+
+        entry = float(row.get("entry_price") or 0.0)
+        if entry <= 0:
+            continue
+        actual_ret = round((actual_close - entry) / entry * 100.0, 3)
+
+        p10 = float(row.get("tfm_p10") or 0.0)
+        p50 = float(row.get("tfm_p50") or entry)
+        p90 = float(row.get("tfm_p90") or 0.0)
+        k_close = float(row.get("kronos_pred_close") or 0.0)
+        k_low = float(row.get("kronos_pred_low") or 0.0)
+        k_high = float(row.get("kronos_pred_high") or 0.0)
+
+        updates = {
+            "settled": True,
+            "settled_at": now_shanghai().isoformat(),
+            "settle_bar_time": settle_bar,
+            "actual_close": actual_close,
+            "actual_ret_pct": actual_ret,
+            "tfm_dir_hit": bool((p50 - entry) * (actual_close - entry) > 0),
+            "tfm_band_hit": bool(p10 <= actual_close <= p90) if (p10 > 0 and p90 > 0) else None,
+            "kronos_dir_hit": bool((k_close - entry) * (actual_close - entry) > 0) if k_close > 0 else None,
+            "kronos_band_hit": bool(k_low <= actual_close <= k_high) if (k_low > 0 and k_high > 0) else None,
+        }
+        if store.settle_arena_row(int(row["id"]), updates):
+            settled_cnt += 1
+    return settled_cnt
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="TimesFM 3.0 × RU 云端定时推演与对比入库")
     parser.add_argument("--timeframes", default="1H,4H,1D", help="推演周期列表，逗号分隔")
@@ -377,6 +428,11 @@ def main() -> int:
 
             for fm, res in per_mode.items():
                 k_cmp = _build_kronos_compare(tf, res, kronos_signals)
+                ind_with_meta = dict(ind)
+                ind_with_meta["band_scale"] = res.get("band_scale", 1.0)
+                ind_with_meta["long_asymmetry"] = res.get("long_asymmetry", 1.0)
+                ind_with_meta["short_asymmetry"] = res.get("short_asymmetry", 1.0)
+
                 record = {
                     "bar_time": ind["bar_time"],
                     "weighted_symbol": WEIGHTED_SYMBOL,
@@ -398,11 +454,11 @@ def main() -> int:
                     "forecast_points": res["forecast_points"],
                     "mode_comparison": mode_cmp,
                     "options_snapshot": live_opt,
-                    "indicators": ind,
+                    "indicators": ind_with_meta,
                     "kronos_compare": k_cmp,
                     "note": (
-                        f"加权 {WEIGHTED_SYMBOL} 建模 → 幅度映射主力 {dom_contract}；"
-                        f"TimesFM 擅长波动分位校准，方向决策须结合右侧 5 因子与期权墙。"
+                        f"加权 {WEIGHTED_SYMBOL} → 主力 {dom_contract} | 保形系数 {res.get('band_scale', 1.0):.2f}x | "
+                        f"多空赔率空间 {res.get('long_asymmetry', 1.0):.2f} / {res.get('short_asymmetry', 1.0):.2f}"
                     ),
                 }
                 summary_rows.append(
@@ -419,6 +475,41 @@ def main() -> int:
                 )
                 if not args.dry_run and store.enabled:
                     store.upsert_forecast(record)
+
+                # 将 1H 周期的 TimesFM-9列 与 Kronos 最新信号成对写入双模型实盘对战台账
+                if tf == "1H" and fm == 9 and k_cmp.get("available") and not args.dry_run and store.enabled:
+                    arena_row = {
+                        "match_key": f"{dom_contract}|1H|{ind['bar_time']}",
+                        "contract": dom_contract,
+                        "timeframe": "1H",
+                        "bar_time": ind["bar_time"],
+                        "entry_price": res["last_dominant_price"],
+                        "tfm_p10": res["p10_end"],
+                        "tfm_p50": res["p50_end"],
+                        "tfm_p90": res["p90_end"],
+                        "tfm_band_scale": res.get("band_scale", 1.0),
+                        "tfm_bias": k_cmp.get("timesfm_bias", "NEUTRAL"),
+                        "kronos_bar_time": k_cmp.get("kronos_bar_time"),
+                        "kronos_direction": k_cmp.get("kronos_direction"),
+                        "kronos_bias": k_cmp.get("kronos_bias", "NEUTRAL"),
+                        "kronos_pred_close": k_cmp.get("kronos_pred_close"),
+                        "kronos_pred_low": k_cmp.get("kronos_pred_low"),
+                        "kronos_pred_high": k_cmp.get("kronos_pred_high"),
+                        "bias_aligned": bool(k_cmp.get("bias_aligned")),
+                        "kronos_in_tfm_band": bool(k_cmp.get("kronos_in_timesfm_p10_p90")),
+                        "opt_atm_iv": live_opt.get("atm_iv"),
+                        "opt_skew_25d": live_opt.get("skew_25d"),
+                        "right_side_score": ind["right_side_score"],
+                    }
+                    if store.upsert_arena_pair(arena_row):
+                        print(f"[对战台账] 已存档 1H 双模型对战快照: {arena_row['match_key']}", flush=True)
+
+        # 自动结算历史未结算的 1H 对战记录
+        if "1H" in tf_dfs and not args.dry_run and store.enabled:
+            last_1h_w = float(tf_dfs["1H"]["close"].iloc[-1])
+            settled_n = _settle_pending_arena(store, tf_dfs["1H"], dom_price / max(last_1h_w, 1.0))
+            if settled_n > 0:
+                print(f"[对战台账] 本次自动结算 {settled_n} 条历史双模型实盘预测。", flush=True)
     finally:
         forecaster.close()
 
