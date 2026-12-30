@@ -1,0 +1,84 @@
+name: TimesFM 3.0 vs 右侧规则 vs Kronos 同台滚动回测
+
+on:
+  workflow_dispatch:
+    inputs:
+      timeframe:
+        description: '回测周期'
+        required: false
+        default: '1D'
+        type: choice
+        options:
+          - 1D
+          - 4H
+          - 1H
+      horizon:
+        description: '单次预测步长（日线推荐5，1H推荐12）'
+        required: false
+        default: '5'
+        type: string
+      windows:
+        description: '滚动测试窗口数'
+        required: false
+        default: '24'
+        type: string
+      stride:
+        description: '滚动步进 bar 数'
+        required: false
+        default: '3'
+        type: string
+
+concurrency:
+  group: timesfm-ru-backtest
+  cancel-in-progress: false
+
+jobs:
+  run-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Python venv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: backend/.venv
+          key: timesfm-venv-py311-${{ hashFiles('backend/requirements.txt') }}-v1
+
+      - name: Cache Hugging Face TimesFM 3.0 weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-timesfm-3-0-pytorch-v1
+
+      - name: Install dependencies (on cache miss)
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv backend/.venv
+          backend/.venv/bin/pip install --upgrade pip
+          backend/.venv/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          backend/.venv/bin/pip install --no-cache-dir -r backend/requirements.txt
+
+      - name: Run Walk-Forward Comparison Backtest
+        env:
+          TQ_USER: ${{ secrets.TQ_USER }}
+          TQ_PASS: ${{ secrets.TQ_PASS }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TIMESFM_MODEL_ID: google/timesfm-3.0-pytorch
+          TIMESFM_ENABLED: "true"
+          TIMESFM_DEVICE: cpu
+          PYTHONUNBUFFERED: "1"
+        run: |
+          backend/.venv/bin/python backend/backtest_compare.py \
+            --timeframe "${{ inputs.timeframe || '1D' }}" \
+            --horizon "${{ inputs.horizon || '5' }}" \
+            --windows "${{ inputs.windows || '24' }}" \
+            --stride "${{ inputs.stride || '3' }}"

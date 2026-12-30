@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+*.keystore
+*.jks
+android-app/build/
+.cache/
+*.log
+.DS_Store

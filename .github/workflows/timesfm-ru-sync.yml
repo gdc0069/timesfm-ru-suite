@@ -1,0 +1,74 @@
+name: TimesFM 3.0 RU 云端推演同步（加权 KQ.i + 真实期权链）
+
+on:
+  workflow_dispatch:
+    inputs:
+      timeframes:
+        description: '推演周期（逗号分隔，建议 1H,4H,1D）'
+        required: false
+        default: '1H,4H,1D'
+        type: string
+      modes:
+        description: '特征列模式（1,5,9）'
+        required: false
+        default: '1,5,9'
+        type: string
+      backfill_days:
+        description: '首次冷启动回填 SHFE 日线期权天数'
+        required: false
+        default: '65'
+        type: string
+
+concurrency:
+  group: timesfm-ru-sync
+  cancel-in-progress: false
+
+jobs:
+  run-timesfm-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Python venv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: backend/.venv
+          key: timesfm-venv-py311-${{ hashFiles('backend/requirements.txt') }}-v1
+
+      - name: Cache Hugging Face TimesFM 3.0 weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-timesfm-3-0-pytorch-v1
+
+      - name: Install dependencies (on cache miss)
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv backend/.venv
+          backend/.venv/bin/pip install --upgrade pip
+          backend/.venv/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          backend/.venv/bin/pip install --no-cache-dir -r backend/requirements.txt
+
+      - name: Run TimesFM 3.0 RU Worker & Sync to Supabase
+        env:
+          TQ_USER: ${{ secrets.TQ_USER }}
+          TQ_PASS: ${{ secrets.TQ_PASS }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TIMESFM_MODEL_ID: google/timesfm-3.0-pytorch
+          TIMESFM_ENABLED: "true"
+          TIMESFM_DEVICE: cpu
+          PYTHONUNBUFFERED: "1"
+        run: |
+          backend/.venv/bin/python backend/timesfm_worker.py \
+            --timeframes "${{ inputs.timeframes || '1H,4H,1D' }}" \
+            --modes "${{ inputs.modes || '1,5,9' }}" \
+            --backfill-days "${{ inputs.backfill_days || '65' }}"
