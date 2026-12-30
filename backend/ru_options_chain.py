@@ -240,12 +240,12 @@ def compute_iv_rank(current_iv: float, historical_ivs: Sequence[float]) -> Optio
     return round(max(0.0, min(100.0, rank)), 2)
 
 
-def _fetch_shfe_option_json_for_date(trade_date: datetime.date) -> Optional[Dict[str, Any]]:
+def _fetch_shfe_option_json_for_date(trade_date: datetime.date, timeout: float = 4.0) -> Optional[Dict[str, Any]]:
     ds = trade_date.strftime("%Y%m%d")
     url = f"https://www.shfe.com.cn/data/tradedata/option/dailydata/kx{ds}.dat"
     try:
         req = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             txt = resp.read().decode("utf-8", errors="replace")
         if txt and txt.lstrip().startswith("{"):
             return json.loads(txt)
@@ -695,8 +695,12 @@ def backfill_shfe_daily_options(
     if len(dates_to_check) > max_fetch_days:
         dates_to_check = dates_to_check[-max_fetch_days:]
 
+    t_start = time.time()
     for d in dates_to_check:
-        payload = _fetch_shfe_option_json_for_date(d)
+        if time.time() - t_start > 45.0:
+            print("[期权回填] 达到单轮 45 秒预算，保存已拉取快照并继续主流程。", flush=True)
+            break
+        payload = _fetch_shfe_option_json_for_date(d, timeout=4.0)
         if not payload:
             continue
         chosen, parity_spot, shfe_rows = _parse_shfe_option_payload(payload, target_short_contract=None)

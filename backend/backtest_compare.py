@@ -55,6 +55,7 @@ def _clean_tq(raw_df: pd.DataFrame) -> pd.DataFrame:
         pd.to_datetime(df["datetime"], unit="ns", utc=True)
         .dt.tz_convert("Asia/Shanghai")
         .dt.tz_localize(None)
+        .astype("datetime64[ns]")
     )
     return pd.DataFrame(
         {

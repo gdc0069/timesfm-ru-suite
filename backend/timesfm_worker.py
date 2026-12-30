@@ -271,22 +271,23 @@ def main() -> int:
             return 1
         dom_contract, dom_price, tf_dfs, live_opt = fetch_ru_market_tqsdk(tq_user, tq_pass, historical_ivs)
 
-        # 增量回填 SHFE 近 N 日真实日线期权快照（若库里不足 45 天）
+        # 增量回填 SHFE 日线期权快照（首次冷启动多补一些，日常运行仅补最近 10 天）
         existing_dates = {str(r["snapshot_time"])[:10] for r in existing_opt_rows}
-        if args.backfill_days > 0 and len(existing_dates) < 45:
+        if args.backfill_days > 0:
             df_1d = tf_dfs["1D"]
             dom_ratio_est = dom_price / max(float(df_1d["close"].iloc[-1]), 1.0)
             spot_by_date = {
                 pd.to_datetime(row["timestamps"]).strftime("%Y-%m-%d"): round_tick(float(row["close"]) * dom_ratio_est)
                 for _, row in df_1d.iterrows()
             }
-            print(f"[期权回填] 已有日线快照 {len(existing_dates)} 条，增量拉取 SHFE 官方期权日报...", flush=True)
+            need_days = 10 if len(existing_dates) >= 20 else args.backfill_days
+            print(f"[期权回填] 已有日线快照 {len(existing_dates)} 条，增量检查最近 {need_days} 天 SHFE 期权日报...", flush=True)
             new_daily = backfill_shfe_daily_options(
                 end_date=now_shanghai().date(),
-                lookback_calendar_days=max(args.backfill_days + 35, 95),
+                lookback_calendar_days=max(need_days + 15, 25),
                 existing_dates=existing_dates,
                 spot_by_date=spot_by_date,
-                max_fetch_days=args.backfill_days,
+                max_fetch_days=need_days,
             )
             if new_daily:
                 print(f"[期权回填] 成功解析 {len(new_daily)} 个交易日真实 RU 期权聚合指标", flush=True)
