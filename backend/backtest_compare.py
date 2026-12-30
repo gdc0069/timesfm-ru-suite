@@ -74,7 +74,18 @@ def fetch_pair_tqsdk(tq_user: str, tq_pass: str, timeframe: str, length: int) ->
     from tqsdk import TqApi, TqAuth
 
     dur = {"1H": 3600, "4H": 14400, "1D": 86400}[timeframe]
-    api = TqApi(auth=TqAuth(tq_user, tq_pass))
+    api = None
+    last_err: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            api = TqApi(auth=TqAuth(tq_user, tq_pass))
+            break
+        except Exception as exc:
+            last_err = exc
+            print(f"[TqSdk 重试 {attempt}/3] 初始化超时/失败: {exc}", flush=True)
+            time.sleep(5.0 * attempt)
+    if api is None:
+        raise RuntimeError(f"TqApi 初始化连续失败: {last_err}")
     try:
         kw = api.get_kline_serial(WEIGHTED_SYMBOL, dur, data_length=length)
         km = api.get_kline_serial(DOMINANT_SYMBOL, dur, data_length=length)

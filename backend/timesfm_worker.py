@@ -112,10 +112,21 @@ def fetch_ru_market_tqsdk(
     tq_pass: str,
     historical_ivs: List[float],
 ) -> Tuple[str, float, Dict[str, pd.DataFrame], Dict[str, Any]]:
-    """通过天勤 TqSdk 一次拉取加权 KQ.i@SHFE.ru (1H/4H/1D)、主力现价与实时 RU 期权链。"""
+    """通过天勤 TqSdk 一次拉取加权 KQ.i@SHFE.ru (1H/4H/1D)、主力现价与实时 RU 期权链（带连接重试）。"""
     from tqsdk import TqApi, TqAuth
 
-    api = TqApi(auth=TqAuth(tq_user, tq_pass))
+    api = None
+    last_err: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            api = TqApi(auth=TqAuth(tq_user, tq_pass))
+            break
+        except Exception as exc:
+            last_err = exc
+            print(f"[TqSdk 重试 {attempt}/3] 初始化超时/失败: {exc}", flush=True)
+            time.sleep(5.0 * attempt)
+    if api is None:
+        raise RuntimeError(f"TqApi 初始化连续失败: {last_err}")
     try:
         dom_quote = api.get_quote(DOMINANT_SYMBOL)
         k_1h = api.get_kline_serial(WEIGHTED_SYMBOL, 3600, data_length=360)
