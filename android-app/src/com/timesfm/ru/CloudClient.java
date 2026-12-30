@@ -68,6 +68,15 @@ public class CloudClient {
         }
     }
 
+    /** 拉取最近 30 条 TimesFM vs Kronos 实盘对战打分台账（表未创建时安全返回空数组） */
+    public static String fetchArenaRecords(String baseUrl, String anonKey) {
+        try {
+            return supabaseGet(baseUrl, anonKey, "timesfm_vs_kronos_arena?select=*&order=created_at.desc&limit=30");
+        } catch (Exception ignored) {
+            return "[]";
+        }
+    }
+
     /** 可选：直连自托管 FastAPI POST /predict */
     public static String postPredictApi(
             String apiUrl, String bearerToken, String timeframe, int featureMode, int horizon, int qLow, int qHigh

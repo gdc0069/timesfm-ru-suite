@@ -219,10 +219,11 @@ def _simulate_trade_pnl(
     stop_price: Optional[float],
     cost_cny: float,
     breakeven_trigger_pts: float = 0.0,
+    take_profit_price: Optional[float] = None,
 ) -> float:
     """
     在未来 horizon 根主力 K 线上模拟单手实盘净盈亏（元/手）。
-    当 breakeven_trigger_pts > 0 时，若浮盈触及该点数（如 1.0×ATR），自动将止损移至成本价保护利润。
+    - 保守撮合顺序：先判当根是否打止损，再判是否触及止盈目标（take_profit_price），最后判浮盈移保本。
     """
     active_stop = stop_price
     moved_be = False
@@ -231,13 +232,19 @@ def _simulate_trade_pnl(
     for h_px, l_px in zip(future_dom_highs, future_dom_lows):
         hf = float(h_px)
         lf = float(l_px)
-        # 保守撮合顺序：先检查当根是否触发当前止损，再判断浮盈移保本（防 bar 内乐观偏差）
         if active_stop is not None and active_stop > 0:
             if side > 0 and lf <= active_stop:
                 exit_px = active_stop
                 break
             if side < 0 and hf >= active_stop:
                 exit_px = active_stop
+                break
+        if take_profit_price is not None and take_profit_price > 0:
+            if side > 0 and hf >= take_profit_price:
+                exit_px = take_profit_price
+                break
+            if side < 0 and lf <= take_profit_price:
+                exit_px = take_profit_price
                 break
         if breakeven_trigger_pts > 0 and not moved_be:
             if side > 0 and (hf - entry_dom) >= breakeven_trigger_pts:
@@ -465,10 +472,11 @@ def main() -> int:
                 f"TimesFM-{fm}列 ({tag})", pnls, dir_hits, cover_hits, widths, pinballs
             )
 
-        # 右侧趋势基准 vs 重构三维融合策略 v2（均衡版 & 精选强共振版）
+        # 右侧趋势基准 vs 融合v3（去P50方向偏见，仅用TimesFM9列保形区间做动态止损止盈与Skew风控）vs 融合v2（含P50过滤对照）
         rs_pnls, rs_dirs = [], []
+        v3_pnls, v3_dirs = [], []
+        v3q_pnls, v3q_dirs = [], []
         f2_pnls, f2_dirs = [], []
-        f2s_pnls, f2s_dirs = [], []
 
         for t in cut_indices:
             sub = df_pair.iloc[: t + 1]
@@ -487,7 +495,7 @@ def main() -> int:
             if side == 0:
                 continue
 
-            # 基准：纯右侧 1.5×ATR 止损
+            # 基准：纯右侧 1.5×ATR 止损，到期平仓
             rs_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
             sl_rs = round_tick(d0 - 1.5 * atr_dom) if side > 0 else round_tick(d0 + 1.5 * atr_dom)
             rs_pnls.append(_simulate_trade_pnl(side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl_rs, cost_cny))
@@ -496,36 +504,73 @@ def main() -> int:
             if not t9:
                 continue
 
-            # 三维门控：
-            # 1) 非对称空间赔率过滤（剔除半山腰追高/低位追空）
-            asym_ok = (t9["long_asym"] >= 1.15) if side > 0 else (t9["short_asym"] >= 1.15)
-            # 2) TimesFM P50 不强烈反向（反方向超过 0.20% 即拦截）
-            p50_not_against = (t9["pred_ret"] >= -0.0020) if side > 0 else (t9["pred_ret"] <= 0.0020)
-            # 3) 期权 25D Skew 逼空/避险阀门
-            skew_ok = (skew_25d < 2.0) if side > 0 else (skew_25d > -2.0)
-
-            # 保形边界止损：在 1.5×ATR 与 TimesFM 保形 P10/P90 之间取合理保护位，并启用 1.0×ATR 移保本
+            # 保形边界止损（不超过 2.2×ATR）+ 保形外沿锁盈目标（P90/P10，至少 1.8×ATR 避免过早下车）
             sl_conformal = round_tick(min(sl_rs, t9["p10"])) if side > 0 else round_tick(max(sl_rs, t9["p90"]))
-            # 防止极端宽止损：最多不超过 2.2×ATR
             max_sl = round_tick(d0 - 2.2 * atr_dom) if side > 0 else round_tick(d0 + 2.2 * atr_dom)
-            sl_v2 = max(sl_conformal, max_sl) if side > 0 else min(sl_conformal, max_sl)
+            sl_v3 = max(sl_conformal, max_sl) if side > 0 else min(sl_conformal, max_sl)
 
-            if asym_ok and p50_not_against and skew_ok:
-                f2_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
-                f2_pnls.append(
+            tp_v3 = (
+                round_tick(max(t9["p90"], d0 + 1.8 * atr_dom))
+                if side > 0
+                else round_tick(min(t9["p10"], d0 - 1.8 * atr_dom))
+            )
+
+            # 期权 Skew 极端阀门（仅在极端逼空/避险时挡逆势单）
+            skew_extreme_ok = (skew_25d < 2.2) if side > 0 else (skew_25d > -2.2)
+
+            # 融合v3-纯风控：绝不用 1H TimesFM P50 方向否决右侧，保留全部右侧趋势信号，仅叠加保形止损止盈+移保本+Skew阀门
+            if skew_extreme_ok:
+                v3_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
+                v3_pnls.append(
                     _simulate_trade_pnl(
-                        side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl_v2, cost_cny, breakeven_trigger_pts=atr_dom
+                        side,
+                        d0,
+                        fut_d_closes,
+                        fut_d_highs,
+                        fut_d_lows,
+                        sl_v3,
+                        cost_cny,
+                        breakeven_trigger_pts=1.2 * atr_dom,
+                        take_profit_price=tp_v3,
                     )
                 )
 
-            # 精选强共振版：严格要求 P50 与右侧同向 + 高非对称赔率 >= 1.25 + 期权阀门通过
-            strong_aligned = (t9["pred_ret"] >= 0.0010) if side > 0 else (t9["pred_ret"] <= -0.0010)
-            high_asym = (t9["long_asym"] >= 1.25) if side > 0 else (t9["short_asym"] >= 1.25)
-            if strong_aligned and high_asym and skew_ok:
-                f2s_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
-                f2s_pnls.append(
+            # 融合v3-趋势精选：右侧强分(>=66/<=34)或 EMA12/26 同向且非超极端追高(dc_pct<92 / >8) + 保形止损止盈 + 移保本
+            ema_aligned = (ind["ema12"] > ind["ema26"]) if side > 0 else (ind["ema12"] < ind["ema26"])
+            not_chasing = (ind["dc_percentile"] <= 92.0) if side > 0 else (ind["dc_percentile"] >= 8.0)
+            strong_rs = (score >= 66) if side > 0 else (score <= 34)
+            if skew_extreme_ok and ema_aligned and (not_chasing or strong_rs):
+                v3q_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
+                v3q_pnls.append(
                     _simulate_trade_pnl(
-                        side, d0, fut_d_closes, fut_d_highs, fut_d_lows, sl_v2, cost_cny, breakeven_trigger_pts=atr_dom
+                        side,
+                        d0,
+                        fut_d_closes,
+                        fut_d_highs,
+                        fut_d_lows,
+                        sl_v3,
+                        cost_cny,
+                        breakeven_trigger_pts=1.2 * atr_dom,
+                        take_profit_price=tp_v3,
+                    )
+                )
+
+            # 对照组：融合v2（含 P50 方向与赔率过滤，主要适用于日线高信噪比周期）
+            asym_ok = (t9["long_asym"] >= 1.15) if side > 0 else (t9["short_asym"] >= 1.15)
+            p50_not_against = (t9["pred_ret"] >= -0.0020) if side > 0 else (t9["pred_ret"] <= 0.0020)
+            if asym_ok and p50_not_against and skew_extreme_ok:
+                f2_dirs.append(1 if side * (actual_end - d0) > 0 else 0)
+                f2_pnls.append(
+                    _simulate_trade_pnl(
+                        side,
+                        d0,
+                        fut_d_closes,
+                        fut_d_highs,
+                        fut_d_lows,
+                        sl_v3,
+                        cost_cny,
+                        breakeven_trigger_pts=1.2 * atr_dom,
+                        take_profit_price=tp_v3,
                     )
                 )
 
@@ -533,9 +578,10 @@ def main() -> int:
             mode_results[1],
             mode_results[5],
             mode_results[9],
-            _summarize_trades("右侧趋势基准(Donchian+OI+MACD)", rs_pnls, rs_dirs),
-            _summarize_trades("融合v2(右侧+赔率过滤+Skew阀门+移保本)", f2_pnls, f2_dirs),
-            _summarize_trades("融合v2精选(强共振+赔率>=1.25+移保本)", f2s_pnls, f2s_dirs),
+            _summarize_trades("右侧趋势基准(纯1.5ATR止损)", rs_pnls, rs_dirs),
+            _summarize_trades("融合v3纯风控(右侧方向+保形SL/TP+移保本+Skew)", v3_pnls, v3_dirs),
+            _summarize_trades("融合v3精选(右侧去追高+保形SL/TP+移保本)", v3q_pnls, v3q_dirs),
+            _summarize_trades("融合v2对照(含TimesFM-P50方向过滤)", f2_pnls, f2_dirs),
         ]
         k_live = evaluate_kronos_live_history(kronos_signals, df_pair)
         if k_live:
@@ -544,7 +590,7 @@ def main() -> int:
         forecaster.close()
 
     md_lines = [
-        f"## TimesFM 3.0 (保形校准) × RU 同台滚动回测战报（{args.timeframe} / horizon={args.horizon}）",
+        f"## TimesFM 3.0 (保形校准) × RU 同台滚动回测战报 v2.2（{args.timeframe} / horizon={args.horizon}）",
         f"- 样本区间：`{sample_start}` ~ `{sample_end}`（共 `{len(cut_indices)}` 个滚动窗口，期权真实覆盖 `{opt_cov_all:.1f}%`）",
         f"- 口径：加权 `{WEIGHTED_SYMBOL}` 信号 → 主力 `{DOMINANT_SYMBOL}` 成交（单手成本 {cost_cny:.0f} 元）",
         "",
@@ -564,17 +610,17 @@ def main() -> int:
 
     m9 = mode_results[9]
     m_rs = metrics[3]
-    m_f2 = metrics[4]
-    m_f2s = metrics[5]
+    m_v3 = metrics[4]
+    m_v3q = metrics[5]
     conclusion = (
-        f"保形校准后 TimesFM-9列 P10-P90 实际覆盖率 {m9['picp_p10_p90_pct']}%（带宽 {m9['pinaw_pct']}%）；"
+        f"保形9列覆盖率 {m9['picp_p10_p90_pct']}%（带宽 {m9['pinaw_pct']}%）；"
         f"纯右侧 {m_rs['trades']}笔 净盈亏 {m_rs['net_pnl_cny']:+.0f}元（回撤 {m_rs['max_drawdown_cny']:.0f}），"
-        f"融合v2 过滤至 {m_f2['trades']}笔 净盈亏 {m_f2['net_pnl_cny']:+.0f}元（回撤 {m_f2['max_drawdown_cny']:.0f}），"
-        f"融合v2精选 {m_f2s['trades']}笔 净盈亏 {m_f2s['net_pnl_cny']:+.0f}元（夏普 {m_f2s['sharpe']:.2f}）。"
+        f"去P50偏见的融合v3纯风控 {m_v3['trades']}笔 净盈亏 {m_v3['net_pnl_cny']:+.0f}元（回撤 {m_v3['max_drawdown_cny']:.0f}, 夏普 {m_v3['sharpe']:.2f}），"
+        f"融合v3精选 {m_v3q['trades']}笔 净盈亏 {m_v3q['net_pnl_cny']:+.0f}元（夏普 {m_v3q['sharpe']:.2f}）。"
     )
     print(f"[核心结论] {conclusion}\n", flush=True)
 
-    run_tag = f"{datetime.datetime.now(SHANGHAI_TZ).strftime('%Y-%m-%d')}_{args.timeframe}_h{args.horizon}_v21"
+    run_tag = f"{datetime.datetime.now(SHANGHAI_TZ).strftime('%Y-%m-%d')}_{args.timeframe}_h{args.horizon}_v22"
     record = {
         "run_tag": run_tag,
         "timeframe": args.timeframe,

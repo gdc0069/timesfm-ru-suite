@@ -42,6 +42,7 @@ public class MainActivity extends Activity {
     private static final String KEY_API_TOKEN = "fastapi_token";
     private static final String KEY_CACHE_FORECASTS = "cache_forecasts_json";
     private static final String KEY_CACHE_BACKTEST = "cache_backtest_json";
+    private static final String KEY_CACHE_ARENA = "cache_arena_json";
 
     private static final int BG_DARK = Color.parseColor("#0A0E17");
     private static final int CARD_BG = Color.parseColor("#131B2A");
@@ -59,6 +60,7 @@ public class MainActivity extends Activity {
 
     private List<TimesFMModel.ForecastRecord> allRecords = new ArrayList<>();
     private TimesFMModel.BacktestRun latestBacktest = null;
+    private TimesFMModel.ArenaSummary arenaSummary = new TimesFMModel.ArenaSummary();
     private TimesFMModel.ForecastRecord activeRecord = null;
 
     private String selectedTf = "1H";
@@ -68,7 +70,7 @@ public class MainActivity extends Activity {
 
     private TextView statusText, contractText, engineBadge, priceText, bandSummaryText;
     private TimesFMChartView chartView;
-    private TextView kronosVerdictText, modeCmpText;
+    private TextView kronosVerdictText, modeCmpText, arenaScoreText;
     private TextView optIvVal, optSkewVal, optPcrVal, optWallVal, optRegimeText;
     private TextView indScoreVal, indDcVal, indRsiVal, indAtrVal, indOiVal, indLevelsText;
     private LinearLayout backtestCard, backtestRows;
@@ -276,6 +278,19 @@ public class MainActivity extends Activity {
         modeCmpText.setLineSpacing(dp(3), 1f);
         modeCmpText.setPadding(0, dp(8), 0, 0);
         cmpCard.addView(modeCmpText);
+
+        arenaScoreText = new TextView(this);
+        arenaScoreText.setText("实盘对战打分板：累计 0 场（执行 migrate_v2_1_arena.sql 后自动记录与结算）");
+        arenaScoreText.setTextColor(Color.parseColor("#CBD5E1"));
+        arenaScoreText.setTextSize(11.5f);
+        arenaScoreText.setLineSpacing(dp(3), 1f);
+        arenaScoreText.setPadding(dp(8), dp(6), dp(8), dp(6));
+        arenaScoreText.setBackground(box(Color.parseColor("#0F172A"), CARD_BORDER, 7));
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        arLp.topMargin = dp(8);
+        arenaScoreText.setLayoutParams(arLp);
+        cmpCard.addView(arenaScoreText);
         content.addView(cmpCard);
 
         // 4. RU 真实期权聚合卡
@@ -465,12 +480,15 @@ public class MainActivity extends Activity {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         String cFore = sp.getString(KEY_CACHE_FORECASTS, "");
         String cBt = sp.getString(KEY_CACHE_BACKTEST, "");
+        String cArena = sp.getString(KEY_CACHE_ARENA, "");
         if (!cFore.isEmpty()) {
             try {
                 allRecords = TimesFMModel.listFromSupabaseJson(cFore);
                 latestBacktest = TimesFMModel.backtestFromSupabaseJson(cBt);
+                arenaSummary = TimesFMModel.arenaFromSupabaseJson(cArena);
                 selectAndRender();
                 renderBacktest();
+                renderArena();
             } catch (Exception ignored) {
             }
         }
@@ -504,14 +522,22 @@ public class MainActivity extends Activity {
                 if (!sbUrl.isEmpty() && !sbAnon.isEmpty()) {
                     String fJson = CloudClient.fetchLatestForecasts(sbUrl, sbAnon);
                     String bJson = CloudClient.fetchLatestBacktest(sbUrl, sbAnon);
+                    String aJson = CloudClient.fetchArenaRecords(sbUrl, sbAnon);
                     List<TimesFMModel.ForecastRecord> list = TimesFMModel.listFromSupabaseJson(fJson);
                     TimesFMModel.BacktestRun bt = TimesFMModel.backtestFromSupabaseJson(bJson);
-                    sp.edit().putString(KEY_CACHE_FORECASTS, fJson).putString(KEY_CACHE_BACKTEST, bJson).apply();
+                    TimesFMModel.ArenaSummary ar = TimesFMModel.arenaFromSupabaseJson(aJson);
+                    sp.edit()
+                            .putString(KEY_CACHE_FORECASTS, fJson)
+                            .putString(KEY_CACHE_BACKTEST, bJson)
+                            .putString(KEY_CACHE_ARENA, aJson)
+                            .apply();
                     mainHandler.post(() -> {
                         allRecords = list;
                         latestBacktest = bt;
+                        arenaSummary = ar;
                         selectAndRender();
                         renderBacktest();
+                        renderArena();
                         statusText.setText("Supabase 已同步 · " + list.size() + " 条分位记录");
                     });
                 } else {
@@ -607,10 +633,41 @@ public class MainActivity extends Activity {
         indAtrVal.setText(fmtInt(r.atr14) + " / " + fmtInt(r.stopDistAtr));
         indOiVal.setText(String.format(Locale.CHINA, "%.2fx · %s", r.volRatio, r.oiPriceState));
         indLevelsText.setText(String.format(
-                Locale.CHINA, "关键位：R2 %s / R1 %s  |  S1 %s / S2 %s",
-                fmtInt(r.r2), fmtInt(r.r1), fmtInt(r.s1), fmtInt(r.s2)
+                Locale.CHINA,
+                "关键位：R2 %s / R1 %s | S1 %s / S2 %s\n保形尺度：%.2fx | 多/空赔率空间：%.2f / %.2f",
+                fmtInt(r.r2), fmtInt(r.r1), fmtInt(r.s1), fmtInt(r.s2),
+                r.bandScale, r.longAsymmetry, r.shortAsymmetry
         ));
         noteText.setText(r.note);
+    }
+
+    private void renderArena() {
+        if (arenaSummary == null || arenaSummary.totalMatches == 0) {
+            arenaScoreText.setText("实盘对战打分板：暂未累计对战记录（云端同步后自动归档并结算）");
+            return;
+        }
+        if (arenaSummary.settledMatches == 0) {
+            arenaScoreText.setText(String.format(
+                    Locale.CHINA,
+                    "实盘对战打分板：已归档 %d 场（最新 %s），待走满 12H 后自动结算胜负",
+                    arenaSummary.totalMatches, arenaSummary.latestMatchTime
+            ));
+            return;
+        }
+        int st = arenaSummary.settledMatches;
+        double tfmBand = arenaSummary.tfmBandHits * 100.0 / st;
+        double tfmDir = arenaSummary.tfmDirHits * 100.0 / st;
+        double kBand = arenaSummary.kronosBandHits * 100.0 / st;
+        double kDir = arenaSummary.kronosDirHits * 100.0 / st;
+        String alignStr = arenaSummary.alignedSettled > 0
+                ? String.format(Locale.CHINA, " | 共振胜率 %.0f%%(%d场)",
+                arenaSummary.alignedHits * 100.0 / arenaSummary.alignedSettled, arenaSummary.alignedSettled)
+                : "";
+        arenaScoreText.setText(String.format(
+                Locale.CHINA,
+                "实盘对战(%d/%d已结算)：TimesFM 区间%.0f%%/方向%.0f%% vs Kronos 区间%.0f%%/方向%.0f%%%s",
+                st, arenaSummary.totalMatches, tfmBand, tfmDir, kBand, kDir, alignStr
+        ));
     }
 
     private void renderBacktest() {

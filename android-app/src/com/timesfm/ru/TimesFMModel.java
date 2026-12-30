@@ -63,6 +63,18 @@ public class TimesFMModel {
         public List<BacktestMetric> metrics = new ArrayList<>();
     }
 
+    public static class ArenaSummary {
+        public int totalMatches;
+        public int settledMatches;
+        public int tfmBandHits;
+        public int tfmDirHits;
+        public int kronosBandHits;
+        public int kronosDirHits;
+        public int alignedSettled;
+        public int alignedHits;
+        public String latestMatchTime = "";
+    }
+
     public static class ForecastRecord {
         public String barTime = "-";
         public String weightedSymbol = "KQ.i@SHFE.ru";
@@ -107,6 +119,9 @@ public class TimesFMModel {
         public double volRatio = 1.0, oiChange;
         public String oiPriceState = "-";
         public double r1, r2, s1, s2;
+        public double bandScale = 1.08;
+        public double longAsymmetry = 1.0;
+        public double shortAsymmetry = 1.0;
 
         // Kronos 交叉对照（只读）
         public boolean kronosAvailable;
@@ -304,6 +319,9 @@ public class TimesFMModel {
         r.r2 = ind.optDouble("r2", 0);
         r.s1 = ind.optDouble("s1", 0);
         r.s2 = ind.optDouble("s2", 0);
+        r.bandScale = ind.optDouble("band_scale", 1.08);
+        r.longAsymmetry = ind.optDouble("long_asymmetry", 1.0);
+        r.shortAsymmetry = ind.optDouble("short_asymmetry", 1.0);
     }
 
     private static void parseKronosCompare(ForecastRecord r, JSONObject kc) {
@@ -376,6 +394,32 @@ public class TimesFMModel {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    public static ArenaSummary arenaFromSupabaseJson(String jsonStr) {
+        ArenaSummary s = new ArenaSummary();
+        if (jsonStr == null || jsonStr.trim().isEmpty()) return s;
+        try {
+            JSONArray arr = new JSONArray(jsonStr);
+            s.totalMatches = arr.length();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                if (i == 0) s.latestMatchTime = o.optString("bar_time", "");
+                if (!o.optBoolean("settled", false)) continue;
+                s.settledMatches++;
+                if (o.optBoolean("tfm_band_hit", false)) s.tfmBandHits++;
+                if (o.optBoolean("tfm_dir_hit", false)) s.tfmDirHits++;
+                if (o.optBoolean("kronos_band_hit", false)) s.kronosBandHits++;
+                if (o.optBoolean("kronos_dir_hit", false)) s.kronosDirHits++;
+                if (o.optBoolean("bias_aligned", false)) {
+                    s.alignedSettled++;
+                    if (o.optBoolean("kronos_dir_hit", false)) s.alignedHits++;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return s;
     }
 
     /**

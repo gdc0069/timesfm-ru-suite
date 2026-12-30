@@ -1,6 +1,10 @@
 name: TimesFM 3.0 RU 云端推演同步（加权 KQ.i + 真实期权链）
 
 on:
+  # 工作日收盘保底定时（北京时间 15:20 日盘收盘 / 23:20 夜盘收盘，亦支持外部定时调用 workflow_dispatch）
+  schedule:
+    - cron: '20 7 * * 1-5'
+    - cron: '20 15 * * 1-5'
   workflow_dispatch:
     inputs:
       timeframes:
